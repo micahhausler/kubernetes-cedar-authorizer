@@ -8,27 +8,44 @@ use crate::k8s_authorizer::{
 use super::err::ParseError;
 use crate::cedar_authorizer::kube_invariants;
 
-use super::attributes::{Attributes, ResourceAttributes, UserInfo, Verb};
+use super::attributes::{AcrAttributes, SarAttributes, ResourceAttributes, UserInfo, Verb};
 use super::err::AuthorizerError;
 use super::selectors::Selector;
 use cedar_policy_core::ast::{self, EntityUID};
 
+/// AuthorizationContext abstracts the information needed to perform authorization.
+/// Different request types (SAR, ACR) implement this trait with different entity construction strategies.
+pub trait AuthorizationContext {
+    /// Returns the user information for authorization.
+    fn user(&self) -> &UserInfo;
+
+    /// Returns the verb/action being requested.
+    fn verb(&self) -> &Verb;
+
+    /// Returns the request type (Resource or NonResource).
+    fn request_type(&self) -> &RequestType;
+
+    /// Indicates whether this context supports conditional authorization.
+    /// SAR supports conditional auth (with unknown entities), ACR does not (all entities known).
+    fn supports_conditional(&self) -> bool;
+}
+
 pub trait KubernetesAuthorizer: Sync {
     /// Determines whether the request is authorized.
     /// Returns a Response object with the decision, reason, and errors, or an unexpected error.
-    fn is_authorized(
+    fn is_authorized<C: AuthorizationContext + Send + Sync>(
         &self,
-        attrs: Attributes,
+        ctx: C,
     ) -> impl std::future::Future<Output = Result<Response, AuthorizerError>> + Send;
 
     /// Convenience method that converts the Result<Response, AuthorizerError> into a Response.
     /// If the Result is an unexpected error, NoOpinion is returned, and the errors are added to the Response.
     /// If the Result is ok, the Response is returned as is.
-    fn is_authorized_response(
+    fn is_authorized_response<C: AuthorizationContext + Send + Sync>(
         &self,
-        attrs: Attributes,
+        ctx: C,
     ) -> impl std::future::Future<Output = Response> + Send {
-        async move { self.is_authorized(attrs).await.into() }
+        async move { self.is_authorized(ctx).await.into() }
     }
 }
 
@@ -158,13 +175,51 @@ impl Display for Decision {
     }
 }
 
-impl Attributes {
+impl AuthorizationContext for SarAttributes {
+    fn user(&self) -> &UserInfo {
+        &self.user
+    }
+
+    fn verb(&self) -> &Verb {
+        &self.verb
+    }
+
+    fn request_type(&self) -> &RequestType {
+        &self.request_type
+    }
+
+    fn supports_conditional(&self) -> bool {
+        true
+    }
+}
+
+impl AuthorizationContext for AcrAttributes {
+    fn user(&self) -> &UserInfo {
+        &self.user
+    }
+
+    fn verb(&self) -> &Verb {
+        &self.verb
+    }
+
+    fn request_type(&self) -> &RequestType {
+        &self.request_type
+    }
+
+    fn supports_conditional(&self) -> bool {
+        false
+    }
+}
+
+impl SarAttributes {
     pub fn from_subject_access_review(value: &SubjectAccessReview) -> Result<Self, ParseError> {
         Self::try_from(value.clone())
     }
 }
 
-impl TryFrom<SubjectAccessReview> for Attributes {
+// TODO: Implement proper AcrAttributes::from_authorization_conditions_request when implementing full ACR support
+
+impl TryFrom<SubjectAccessReview> for SarAttributes {
     type Error = ParseError;
     fn try_from(value: SubjectAccessReview) -> Result<Self, Self::Error> {
         let spec = value.spec;
@@ -180,7 +235,7 @@ impl TryFrom<SubjectAccessReview> for Attributes {
             (Some(resource_attrs), None) => {
                 let verb: Verb = resource_attrs.verb.unwrap_or_default().parse()?;
 
-                Ok(Attributes {
+                Ok(SarAttributes {
                     user,
                     verb: verb.clone(),
                     request_type: RequestType::Resource(ResourceAttributes {
@@ -234,7 +289,7 @@ impl TryFrom<SubjectAccessReview> for Attributes {
                     }),
                 })
             }
-            (None, Some(nonresource_attrs)) => Ok(Attributes {
+            (None, Some(nonresource_attrs)) => Ok(SarAttributes {
                 user,
                 verb: nonresource_attrs.verb.unwrap_or_default().parse()?,
                 request_type: RequestType::NonResource(NonResourceAttributes {

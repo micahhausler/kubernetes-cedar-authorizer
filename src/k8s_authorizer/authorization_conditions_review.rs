@@ -7,7 +7,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Status};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use super::extended_sar::SubjectAccessReviewConditionSet;
+use super::extended_sar::{SubjectAccessReview, SubjectAccessReviewConditionSet};
 
 /// GroupVersionKind contains a group, version, and kind.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -197,6 +197,17 @@ pub struct AuthorizationConditionsResponse {
     /// +optional
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
+}
+
+/// AuthorizationRequest is an enum that can represent either a SubjectAccessReview
+/// or an AuthorizationConditionsReview request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AuthorizationRequest {
+    /// Standard SubjectAccessReview request
+    SubjectAccessReview(SubjectAccessReview),
+    /// AuthorizationConditionsReview request
+    AuthorizationConditionsReview(AuthorizationConditionsReview),
 }
 
 #[cfg(test)]

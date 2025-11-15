@@ -33,14 +33,14 @@ pub fn new_uuid() -> Uuid {
     }
 }
 
-pub(super) struct EntityBuilder {
+pub(crate) struct EntityBuilder {
     entity_eid: Option<Eid>,
     entity_tags: Option<BTreeMap<SmolStr, Value>>,
     record_builder: RecordBuilderImpl,
 }
 
 impl EntityBuilder {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entity_eid: None,
             record_builder: RecordBuilderImpl::new(),
@@ -54,7 +54,7 @@ impl EntityBuilder {
         self
     }
 
-    pub(super) fn build_unknown(entity_type_name: Name) -> BuiltEntity {
+    pub(crate) fn build_unknown(entity_type_name: Name) -> BuiltEntity {
         let uid = EntityUID::from_components(
             EntityType::EntityType(entity_type_name),
             Eid::new(new_uuid().to_smolstr()),
@@ -67,7 +67,7 @@ impl EntityBuilder {
         }
     }
 
-    pub(super) fn build(mut self, entity_type_name: Name) -> BuiltEntity {
+    pub(crate) fn build(mut self, entity_type_name: Name) -> BuiltEntity {
         let eid = match self.entity_eid {
             Some(eid) => eid,
             None => Eid::new(new_uuid().to_smolstr()),
@@ -282,7 +282,7 @@ impl IntoValueWithEntities for &metav1::ObjectMeta {
     }
 }
 
-pub trait RecordBuilder: Sized {
+pub(crate) trait RecordBuilder: Sized {
     /// Adds an attribute to the record being built, if Some(value).
     /// Any entities associated with the value are added to the record builder.
     fn add_attr<K: Into<SmolStr>, V: IntoValueWithEntities>(&mut self, key: K, value: V);
@@ -350,7 +350,7 @@ impl<T: IntoValueWithEntities + HasUnknownType> IntoValueWithEntities for Partia
     }
 }
 
-pub(super) struct RecordBuilderImpl {
+pub(crate) struct RecordBuilderImpl {
     entity_attrs: Option<BTreeMap<SmolStr, Value>>,
     entities: HashMap<EntityUID, PartialEntity>,
     unknown_jsonpaths_to_uid: HashMap<String, EntityUID>,
@@ -392,7 +392,7 @@ impl IntoValueWithEntities for RecordBuilderImpl {
 }
 
 impl RecordBuilderImpl {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entity_attrs: None,
             entities: HashMap::new(),
@@ -401,10 +401,10 @@ impl RecordBuilderImpl {
     }
 }
 
-pub(super) struct BuiltEntity {
-    uid: EntityUID,
-    entities: HashMap<EntityUID, PartialEntity>,
-    unknown_jsonpaths_to_uid: HashMap<String, EntityUID>,
+pub(crate) struct BuiltEntity {
+    pub(crate) uid: EntityUID,
+    pub(crate) entities: HashMap<EntityUID, PartialEntity>,
+    pub(crate) unknown_jsonpaths_to_uid: HashMap<String, EntityUID>,
 }
 
 impl IntoValueWithEntities for BuiltEntity {
@@ -424,10 +424,10 @@ impl IntoValueWithEntities for BuiltEntity {
 }
 
 impl BuiltEntity {
-    pub(super) fn uid(&self) -> &EntityUID {
+    pub(crate) fn uid(&self) -> &EntityUID {
         &self.uid
     }
-    pub(super) fn into_parts(
+    pub(crate) fn into_parts(
         self,
         toplevel_name: &str,
     ) -> (

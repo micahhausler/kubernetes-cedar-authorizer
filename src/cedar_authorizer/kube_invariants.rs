@@ -91,6 +91,50 @@ pub fn residual_policy_set_to_conditions_chain(
     Some(conditions)
 }
 
+/// Convert a SubjectAccessReviewConditionSet containing Cedar policy conditions
+/// back into a PolicySet that can be evaluated.
+///
+/// This function filters conditions by type `cedarpolicy.com/authorization-cedar`,
+/// parses each condition's policy string, and combines them into a single PolicySet.
+///
+/// # Arguments
+/// * `condition_set` - The condition set containing Cedar policy conditions
+/// * `schema` - The Cedar schema needed for policy parsing and validation
+///
+/// # Returns
+/// A `Result` containing the parsed `PolicySet`, or an error if parsing fails.
+pub fn conditions_chain_to_policy_set(
+    condition_set: &crate::k8s_authorizer::SubjectAccessReviewConditionSet,
+    schema: std::sync::Arc<super::kube_invariants::Schema>,
+) -> Result<super::kube_invariants::PolicySet, anyhow::Error> {
+    // Filter conditions by type and extract Cedar policy strings
+    let cedar_conditions: Vec<&SubjectAccessReviewCondition> = condition_set
+        .conditions
+        .as_ref()
+        .map(|conditions| {
+            conditions
+                .iter()
+                .filter(|c| c.r#type == CEDAR_CONDITION_TYPE)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if cedar_conditions.is_empty() {
+        // Return an empty PolicySet
+        return PolicySet::new(&ast::PolicySet::new(), schema)
+            .map_err(|e| anyhow::anyhow!("Failed to create empty PolicySet: {}", e));
+    }
+
+    // Combine all policy strings with newlines and parse as a single PolicySet
+    let combined_policy_string = cedar_conditions
+        .iter()
+        .map(|c| c.condition.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    PolicySet::from_str(&combined_policy_string, schema)
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AuthorizationConditions(pub Vec<AuthorizationCELCondition>);
@@ -187,4 +231,152 @@ impl AuthorizationCELCondition {
 pub enum AuthorizationCELConditionEffect {
     Allow,
     Deny,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::k8s_authorizer::SubjectAccessReviewConditionEffect;
+    use cedar_policy_core::extensions::Extensions;
+    use cedar_policy_core::validator::json_schema::Fragment;
+    use std::sync::Arc;
+
+    #[test]
+    fn test_conditions_chain_to_policy_set() {
+        // Load schema from test files
+        let (schema, _) = Fragment::from_cedarschema_str(
+            include_str!("testfiles/simple.cedarschema"),
+            Extensions::all_available(),
+        )
+        .unwrap();
+        let schema = Schema::new(schema).unwrap();
+        let schema = Arc::new(schema);
+
+        // Test 1: Convert conditions with Cedar policies
+        let condition_set = crate::k8s_authorizer::SubjectAccessReviewConditionSet {
+            allowed: false,
+            denied: false,
+            failure_mode: None,
+            conditions: Some(vec![
+                SubjectAccessReviewCondition {
+                    id: "test-policy-1".to_string(),
+                    effect: SubjectAccessReviewConditionEffect::Allow,
+                    r#type: CEDAR_CONDITION_TYPE.to_string(),
+                    condition: r#"@id("test-policy-1")
+permit(
+    principal is k8s::User,
+    action,
+    resource
+) when { principal.username == "testuser" };"#
+                        .to_string(),
+                    description: None,
+                },
+                SubjectAccessReviewCondition {
+                    id: "test-policy-2".to_string(),
+                    effect: SubjectAccessReviewConditionEffect::DenyRequest,
+                    r#type: CEDAR_CONDITION_TYPE.to_string(),
+                    condition: r#"@id("test-policy-2")
+forbid(
+    principal,
+    action,
+    resource
+) when { resource.name == "forbidden" };"#
+                        .to_string(),
+                    description: None,
+                },
+            ]),
+        };
+
+        let policy_set = conditions_chain_to_policy_set(&condition_set, schema.clone()).unwrap();
+        assert!(!policy_set.is_empty());
+        assert_eq!(policy_set.as_ref().policies().count(), 2);
+
+        // Verify we have both permit and forbid policies
+        let policies: Vec<_> = policy_set.as_ref().policies().collect();
+        let effects: Vec<_> = policies.iter().map(|p| p.effect()).collect();
+        assert!(effects.contains(&ast::Effect::Permit));
+        assert!(effects.contains(&ast::Effect::Forbid));
+
+        // Test 2: Filter out non-Cedar conditions
+        let condition_set = crate::k8s_authorizer::SubjectAccessReviewConditionSet {
+            allowed: false,
+            denied: false,
+            failure_mode: None,
+            conditions: Some(vec![
+                SubjectAccessReviewCondition {
+                    id: "cedar-policy".to_string(),
+                    effect: SubjectAccessReviewConditionEffect::Allow,
+                    r#type: CEDAR_CONDITION_TYPE.to_string(),
+                    condition: r#"@id("cedar-policy")
+permit(
+    principal is k8s::User,
+    action,
+    resource
+) when { principal.username == "testuser" };"#
+                        .to_string(),
+                    description: None,
+                },
+                SubjectAccessReviewCondition {
+                    id: "cel-policy".to_string(),
+                    effect: SubjectAccessReviewConditionEffect::Allow,
+                    r#type: "k8s.io/authorization-cel".to_string(),
+                    condition: "request.user.username == 'testuser'".to_string(),
+                    description: None,
+                },
+            ]),
+        };
+
+        let policy_set = conditions_chain_to_policy_set(&condition_set, schema.clone()).unwrap();
+        assert!(!policy_set.is_empty());
+        // Should only have the Cedar policy, not the CEL one
+        assert_eq!(policy_set.as_ref().policies().count(), 1);
+        // Verify it's a permit policy (the Cedar one)
+        let policy = policy_set.as_ref().policies().next().unwrap();
+        assert_eq!(policy.effect(), ast::Effect::Permit);
+
+        // Test 3: Empty conditions
+        let condition_set = crate::k8s_authorizer::SubjectAccessReviewConditionSet {
+            allowed: false,
+            denied: false,
+            failure_mode: None,
+            conditions: None,
+        };
+
+        let policy_set = conditions_chain_to_policy_set(&condition_set, schema.clone()).unwrap();
+        assert!(policy_set.is_empty());
+
+        // Test 4: Conditions with no Cedar policies
+        let condition_set = crate::k8s_authorizer::SubjectAccessReviewConditionSet {
+            allowed: false,
+            denied: false,
+            failure_mode: None,
+            conditions: Some(vec![SubjectAccessReviewCondition {
+                id: "cel-only".to_string(),
+                effect: SubjectAccessReviewConditionEffect::Allow,
+                r#type: "k8s.io/authorization-cel".to_string(),
+                condition: "request.user.username == 'testuser'".to_string(),
+                description: None,
+            }]),
+        };
+
+        let policy_set = conditions_chain_to_policy_set(&condition_set, schema.clone()).unwrap();
+        assert!(policy_set.is_empty());
+
+        // Test 5: Invalid Cedar policy should return error
+        let condition_set = crate::k8s_authorizer::SubjectAccessReviewConditionSet {
+            allowed: false,
+            denied: false,
+            failure_mode: None,
+            conditions: Some(vec![SubjectAccessReviewCondition {
+                id: "invalid-policy".to_string(),
+                effect: SubjectAccessReviewConditionEffect::Allow,
+                r#type: CEDAR_CONDITION_TYPE.to_string(),
+                condition: "this is not a valid Cedar policy".to_string(),
+                description: None,
+            }]),
+        };
+
+        let result = conditions_chain_to_policy_set(&condition_set, schema.clone());
+        assert!(result.is_err());
+    }
 }

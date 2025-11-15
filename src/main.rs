@@ -1,5 +1,6 @@
 use axum::{
     extract::Json,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
@@ -7,8 +8,9 @@ use itertools::Itertools;
 use kubernetes_cedar_authorizer::{
     cedar_authorizer::{self, symcc::LocalSolverFactory},
     k8s_authorizer::{
-        self, KubernetesAuthorizer, SubjectAccessReview, SubjectAccessReviewConditionSet,
-        SubjectAccessReviewStatus,
+        self, AuthorizationConditionsReview, AuthorizationConditionsResponse,
+        AuthorizationRequest, KubernetesAuthorizer, SubjectAccessReview,
+        SubjectAccessReviewConditionSet, SubjectAccessReviewStatus,
     },
 };
 
@@ -212,9 +214,24 @@ async fn readyz_handler() -> &'static str {
 #[instrument(skip(authorizer), ret, err)]
 async fn authorize_handler(
     State(authorizer): State<Arc<CedarKubeAuthorizer>>,
-    Json(review): Json<SubjectAccessReview>,
-) -> Result<Json<SubjectAccessReview>, k8s_authorizer::AuthorizerError> {
-    let attrs = k8s_authorizer::Attributes::from_subject_access_review(&review)?;
+    Json(request): Json<AuthorizationRequest>,
+) -> Result<Response, k8s_authorizer::AuthorizerError> {
+    match request {
+        AuthorizationRequest::SubjectAccessReview(review) => {
+            handle_subject_access_review(authorizer, review).await
+        }
+        AuthorizationRequest::AuthorizationConditionsReview(review) => {
+            handle_authorization_conditions_review(authorizer, review).await
+        }
+    }
+}
+
+#[instrument(skip(authorizer), ret, err)]
+async fn handle_subject_access_review(
+    authorizer: Arc<CedarKubeAuthorizer>,
+    mut review: SubjectAccessReview,
+) -> Result<Response, k8s_authorizer::AuthorizerError> {
+    let attrs = k8s_authorizer::SarAttributes::from_subject_access_review(&review)?;
     let is_authorized = authorizer.is_authorized(attrs).await?;
 
     let mut conditions_chain = None;
@@ -311,9 +328,83 @@ async fn authorize_handler(
         ),
         conditions_chain: conditions_chain,
     });
-    let review = SubjectAccessReview { status, ..review };
+    review.status = status;
     // TODO: Handle generateName precision; we cannot do an exact match, but we can do a prefix match.
     // Or try it out, most likely the server already generated a name from the prefix at the time AdmissionReview is sent.
 
-    Ok(Json(review))
+    Ok(Json(review).into_response())
+}
+
+#[instrument(skip(authorizer), ret, err)]
+async fn handle_authorization_conditions_review(
+    authorizer: Arc<CedarKubeAuthorizer>,
+    mut review: AuthorizationConditionsReview,
+) -> Result<Response, k8s_authorizer::AuthorizerError> {
+    let req = review.request.as_ref().ok_or_else(|| {
+        k8s_authorizer::AuthorizerError::AuthorizerParseError(
+            k8s_authorizer::ParseError::InvalidSubjectAccessReview(
+                "AuthorizationConditionsReview request is required".to_string(),
+            ),
+        )
+    })?;
+
+    let attrs = k8s_authorizer::AcrAttributes::new(req.clone())?;
+
+    let schema = authorizer.schema();
+    let conditions_policy_set = cedar_authorizer::kube_invariants::conditions_chain_to_policy_set(
+        &attrs.condition_set,
+        schema.clone(),
+    )
+    .map_err(|e| k8s_authorizer::AuthorizerError::UnexpectedSchemaShape(e.to_string()))?;
+
+    let entities = attrs.build_entities(&schema.clone())?;
+
+    let reqenv = cedar_policy::RequestEnv::new(
+        entities.principal_entity.uid().entity_type().clone().into(),
+        entities.action_entity.uid().into(),
+        entities.resource_entity.uid().entity_type().clone().into(),
+    );
+
+
+
+
+    
+    let is_authorized = authorizer.is_authorized(attrs).await?;
+
+    let uid = req.uid.clone();
+    let response = AuthorizationConditionsResponse {
+        uid,
+        allowed: is_authorized.decision == k8s_authorizer::Decision::Allow,
+        denied: match is_authorized.decision {
+            k8s_authorizer::Decision::Allow => false,
+            k8s_authorizer::Decision::Conditional(_, _) => false,
+            k8s_authorizer::Decision::Deny => true,
+            k8s_authorizer::Decision::NoOpinion => false,
+        },
+        result: if is_authorized.decision == k8s_authorizer::Decision::Deny {
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Status {
+                message: Some(is_authorized.reason.to_string()),
+                reason: Some("Forbidden".to_string()),
+                code: Some(403),
+                ..Default::default()
+            })
+        } else {
+            None
+        },
+        audit_annotations: None,
+        warnings: if !is_authorized.errors.is_empty() {
+            Some(
+                is_authorized
+                    .errors
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect(),
+            )
+        } else {
+            None
+        },
+    };
+    review.response = Some(response);
+
+    Ok(Json(review).into_response())
 }

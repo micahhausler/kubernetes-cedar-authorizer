@@ -4,7 +4,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
 };
 use std::collections::HashSet;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Selector {
     pub key: String,
     // Does the key point to a required value, or optional/nullable one?
@@ -53,7 +53,7 @@ impl Selector {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum SelectorPredicate {
     Exists,
     NotExists,

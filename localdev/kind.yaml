@@ -8,7 +8,7 @@ featureGates:
   ConditionalAuthorization: true
 nodes:
 - role: control-plane
-  image: kindest/node:luxas_conditional_authz_2_latest
+  image: kindest/node:luxas_conditional_authz_4_latest
   kubeadmConfigPatches:
   - |
     kind: ClusterConfiguration

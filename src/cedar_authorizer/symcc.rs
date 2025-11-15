@@ -3,7 +3,7 @@ use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 use crate::{
     cedar_authorizer::kube_invariants,
     k8s_authorizer::{
-        self, Attributes, RequestType, StarWildcardStringSelector, SymbolicEvaluationError,
+        self, RequestType, StarWildcardStringSelector, SymbolicEvaluationError,
     },
 };
 use cedar_policy_core::{ast, expr_builder::ExprBuilder};
@@ -62,9 +62,9 @@ impl<F: SolverFactory<S>, S: Solver> SymbolicEvaluator<F, S> {
         })
     }
 
-    pub async fn selector_conditions_are_authorized(
+    pub async fn selector_conditions_are_authorized<Ctx: crate::k8s_authorizer::AuthorizationContext>(
         &self,
-        attrs: &Attributes,
+        ctx: &Ctx,
         reqenv: &cedar_policy::RequestEnv,
         is_authorized: kube_invariants::PolicySet,
         unknown_jsonpaths_to_uid: HashMap<String, ast::EntityUID>,
@@ -106,7 +106,7 @@ impl<F: SolverFactory<S>, S: Solver> SymbolicEvaluator<F, S> {
         // For non-resource requests:
         // - resource.path: "any" if unknown => no restrictions in object_selected
 
-        match &attrs.request_type {
+        match ctx.request_type() {
             RequestType::Resource(resource_attrs) => {
                 object_selected_expr = apply_field_selectors_to_expr(
                     object_selected_expr,

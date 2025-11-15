@@ -18,8 +18,8 @@ use crate::cedar_authorizer::kube_invariants::{self};
 use crate::cedar_authorizer::kube_invariants::{ActionCapability, DetailedDecision};
 use crate::cedar_authorizer::symcc;
 use crate::k8s_authorizer::{
-    Attributes, AuthorizerError, EmptyWildcardStringSelector, KubernetesAuthorizer, Reason,
-    ResourceAttributes, Response, Verb,
+    AuthorizationContext, AuthorizerError, EmptyWildcardStringSelector, KubernetesAuthorizer,
+    Reason, ResourceAttributes, Response, Verb,
 };
 use crate::k8s_authorizer::{CombinedResource, RequestType};
 use crate::k8s_authorizer::{StarWildcardStringSelector, UserInfo};
@@ -71,7 +71,12 @@ impl<F: symcc::SolverFactory<C>, C: Solver> CedarKubeAuthorizer<F, C> {
         })
     }
 
-    fn construct_principal(user: &UserInfo) -> Result<BuiltEntity, AuthorizerError> {
+    /// Get the schema used by this authorizer
+    pub fn schema(&self) -> std::sync::Arc<kube_invariants::Schema> {
+        self.policies.schema()
+    }
+
+    pub(crate) fn construct_principal(user: &UserInfo) -> Result<BuiltEntity, AuthorizerError> {
         // If the principal is any, it must match any user and use partial evaluation. Disregard any existing attributes.
         if UserInfo::is_any_username(&user.name) {
             return Ok(EntityBuilder::new().build(PRINCIPAL_UNAUTHENTICATEDUSER.name.name()));
@@ -395,9 +400,9 @@ impl<F: symcc::SolverFactory<C>, C: Solver> CedarKubeAuthorizer<F, C> {
     }
 
     // INVARIANT: verb is validated to exist in the schema already.
-    async fn is_authorized_for_action(
+    async fn is_authorized_for_action<Ctx: AuthorizationContext>(
         &self,
-        attrs: &Attributes,
+        ctx: &Ctx,
         action: &str,
         cedar_ns_name: &Option<Name>,
     ) -> Result<DetailedDecision, AuthorizerError> {
@@ -406,14 +411,14 @@ impl<F: symcc::SolverFactory<C>, C: Solver> CedarKubeAuthorizer<F, C> {
             .schema_ref()
             .get_action_capabilities(cedar_ns_name, action);
         // TODO: Unit-test the construct_principal/resource functions.
-        let principal_entity = Self::construct_principal(&attrs.user)?;
+        let principal_entity = Self::construct_principal(ctx.user())?;
         let (resource_entity, namespace_scoped) =
-            self.construct_resource(&attrs.request_type, &action_capability)?;
+            self.construct_resource(ctx.request_type(), &action_capability)?;
 
         let principal_entity_uid = principal_entity.uid().clone();
         let resource_entity_uid = resource_entity.uid().clone();
 
-        let action_entity_uid: ast::EntityUID = match &attrs.request_type {
+        let action_entity_uid: ast::EntityUID = match ctx.request_type() {
             RequestType::Resource(_) => format!(r#"k8s::Action::"{action}""#).parse()?,
             RequestType::NonResource(_) => {
                 format!(r#"k8s::nonresource::Action::"{action}""#).parse()?
@@ -472,7 +477,7 @@ impl<F: symcc::SolverFactory<C>, C: Solver> CedarKubeAuthorizer<F, C> {
 
                 // Conditional Authorization is only supported for resource requests.
                 // Thus, fold any non-resource request residual into NoOpinion.
-                let resource_attrs = match &attrs.request_type {
+                let resource_attrs = match ctx.request_type() {
                     RequestType::Resource(resource_attrs) => resource_attrs,
                     RequestType::NonResource(_) => return Ok(DetailedDecision::NoOpinion),
                 };
@@ -515,7 +520,7 @@ impl<F: symcc::SolverFactory<C>, C: Solver> CedarKubeAuthorizer<F, C> {
                     match self
                         .symcc_evaluator
                         .selector_conditions_are_authorized(
-                            attrs,
+                            ctx,
                             &reqenv,
                             condition,
                             unknown_jsonpaths_to_uid,
@@ -585,9 +590,14 @@ impl<F: symcc::SolverFactory<C>, C: Solver> CedarKubeAuthorizer<F, C> {
 impl<F: symcc::SolverFactory<C> + Send + Sync, C: Solver + Send + Sync> KubernetesAuthorizer
     for CedarKubeAuthorizer<F, C>
 {
-    async fn is_authorized(&self, mut attrs: Attributes) -> Result<Response, AuthorizerError> {
-        let action_str = attrs.verb.to_string();
-        let cedar_ns_name = match &mut attrs.request_type {
+    async fn is_authorized<Ctx: AuthorizationContext + Send + Sync>(
+        &self,
+        ctx: Ctx,
+    ) -> Result<Response, AuthorizerError> {
+        let action_str = ctx.verb().to_string();
+        // We need to handle mutable request_type, so we'll work with a clone for now
+        let mut request_type = ctx.request_type().clone();
+        let cedar_ns_name = match &mut request_type {
             RequestType::Resource(resource_attrs) => {
                 // Lookup the action capabilities for the resource request. An error is returned if the action is not supported.
                 let action_capability = self
@@ -623,7 +633,7 @@ impl<F: symcc::SolverFactory<C> + Send + Sync, C: Solver + Send + Sync> Kubernet
             return Err(AuthorizerError::UnsupportedVerb(action_str));
         }
 
-        match attrs.verb {
+        match ctx.verb() {
             // If the action is Any, verify that all actions are unconditionally allowed.
             Verb::Any => {
                 let errors = Vec::new();
@@ -632,7 +642,7 @@ impl<F: symcc::SolverFactory<C> + Send + Sync, C: Solver + Send + Sync> Kubernet
                 // Deliberately shadow the action_str and action_schemadef variables so they aren't accidentally used.
                 for (action_str, _) in cedar_ns.actions.iter() {
                     let resp = self
-                        .is_authorized_for_action(&attrs, action_str.as_str(), cedar_ns_name)
+                        .is_authorized_for_action(&ctx, action_str.as_str(), cedar_ns_name)
                         .await?;
                     // TODO: Propagate errors?
 
@@ -677,7 +687,7 @@ impl<F: symcc::SolverFactory<C> + Send + Sync, C: Solver + Send + Sync> Kubernet
             // TODO: Maybe we want still to fold here too?
             _ => {
                 match self
-                    .is_authorized_for_action(&attrs, &action_str, cedar_ns_name)
+                    .is_authorized_for_action(&ctx, &action_str, cedar_ns_name)
                     .await?
                 {
                     // TODO: Propagate errors
